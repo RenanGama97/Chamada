@@ -107,7 +107,9 @@ grupo** mostra "nuvem".
 ### 3.2 Ligar o push de verdade (com o app fechado)
 
 Sem isso, o lembrete só aparece quando o irmão abre o app. Com isso, chega
-como notificação do celular na véspera e no dia do turno, com o app fechado.
+como notificação do celular **na véspera** (1 aviso) **e no dia do turno**
+(até 3 avisos — manhã, tarde e noite — contando quantas horas faltam para
+abrir, pra realmente não esquecer), com o app fechado.
 
 Dá para fazer tudo pelo navegador, sem instalar nada.
 
@@ -142,24 +144,62 @@ dependência para instalar.
 A resposta é um resumo, algo como:
 
 ```json
-{ "hoje": "2026-08-18", "amanha": "2026-08-19", "turnos": 2, "enviados": 1, "falhas": 0 }
+{ "hoje": "2026-08-18", "amanha": "2026-08-19", "faixa": "tarde", "turnos": 2, "enviados": 1, "falhas": 0, "ignoradosPorJaTerPassado": 0 }
 ```
 
 - `turnos` conta os horários de hoje e amanhã na escala publicada
 - `enviados` conta as notificações que saíram
+- `ignoradosPorJaTerPassado` conta turnos de hoje cujo horário de abertura já
+  passou (não faz sentido avisar "faltam X horas" de um turno que já começou)
 - se der `enviados: 0` com `turnos: 0`, é só porque não há ninguém escalado
   para hoje nem para amanhã — gere uma escala que cubra esses dias e teste de novo
 
-**4. Agendar para todo dia.** No **SQL Editor**, uma vez só (8h de Brasília =
-11h UTC):
+**4. Agendar 3 vezes por dia.** Esse é o passo que faz o aviso chegar sozinho,
+sem ninguém precisar abrir o app ou tocar em Invoke — **se você pular esse
+passo, a função fica publicada mas nunca é chamada, e nenhuma notificação de
+turno chega**. No **SQL Editor**, uma vez só:
 
 ```sql
 create extension if not exists pg_cron;
 create extension if not exists pg_net;
 
+-- remove um agendamento antigo (de versões anteriores), se existir
+do $$
+begin
+  perform cron.unschedule('lembretes-igreja-aberta');
+exception when others then
+  null;
+end
+$$;
+
+-- manhã: 8h de Brasília = 11h UTC
 select cron.schedule(
-  'lembretes-igreja-aberta',
+  'lembretes-igreja-aberta-manha',
   '0 11 * * *',
+  $$
+  select net.http_post(
+    url := 'https://SEU-PROJETO.supabase.co/functions/v1/lembretes',
+    headers := '{"Authorization": "Bearer SUA_SERVICE_ROLE_KEY"}'::jsonb
+  );
+  $$
+);
+
+-- tarde: 14h de Brasília = 17h UTC
+select cron.schedule(
+  'lembretes-igreja-aberta-tarde',
+  '0 17 * * *',
+  $$
+  select net.http_post(
+    url := 'https://SEU-PROJETO.supabase.co/functions/v1/lembretes',
+    headers := '{"Authorization": "Bearer SUA_SERVICE_ROLE_KEY"}'::jsonb
+  );
+  $$
+);
+
+-- noite: 21h de Brasília = 0h UTC (meia-noite do dia seguinte, em UTC)
+select cron.schedule(
+  'lembretes-igreja-aberta-noite',
+  '0 0 * * *',
   $$
   select net.http_post(
     url := 'https://SEU-PROJETO.supabase.co/functions/v1/lembretes',
@@ -170,16 +210,22 @@ select cron.schedule(
 ```
 
 Troque o endereço e a `SUA_SERVICE_ROLE_KEY` pelos do seu projeto (Settings →
-API). Para conferir depois: `select * from cron.job;`.
+API). Para conferir depois: `select * from cron.job;` (precisa aparecer 3
+linhas, uma pra cada horário).
 
 **5. No celular de cada irmão.** Em **Ajustes → Lembretes no celular**, tocar em
 **Ativar lembretes** e aceitar a permissão. É isso que registra o aparelho; sem
 esse passo, não há para onde mandar. No iPhone só funciona depois de adicionar
 o app à Tela de Início.
 
-**Como funciona por dentro:** a função avisa quem abre **hoje** e quem abre
-**amanhã**, guarda o que já mandou (tabela `lembretes_enviados`) para não
-repetir, e apaga sozinha as inscrições de aparelhos que desinstalaram o app.
+**Como funciona por dentro:** a função roda 3x por dia (manhã, tarde, noite).
+Na véspera, manda 1 aviso só ("amanhã é o seu dia"). No dia do turno, manda um
+aviso a cada chamada em que o horário de abertura ainda não chegou, dizendo
+quantas horas faltam — na prática, até 3 avisos ao longo do dia pra quem abre
+à noite, e menos para quem abre de manhã (já que depois do horário de
+abertura a função para de avisar sobre aquele turno). Guarda o que já mandou
+(tabela `lembretes_enviados`) para não repetir o mesmo aviso, e apaga sozinha
+as inscrições de aparelhos que desinstalaram o app.
 
 ### 3.3 Avisar todo mundo quando sai uma versão nova (opcional)
 
