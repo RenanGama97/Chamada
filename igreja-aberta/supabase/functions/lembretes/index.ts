@@ -1,7 +1,11 @@
 // Edge Function "lembretes" — avisa no celular quem abre a igreja hoje e
 // quem abre amanhã, mesmo com o app fechado.
 //
-// Roda no Supabase (Deno) uma vez por dia, chamada pelo agendamento do banco.
+// Roda no Supabase (Deno), chamada 3 vezes por dia pelo agendamento do banco
+// (manhã, tarde e noite) — veja o README.md, seção 3.2, passo 4. Cada
+// chamada reaproveita a mesma lógica: descobre a hora local e manda o aviso
+// certo pra quem ainda não recebeu aquele aviso específico.
+//
 // Não depende de nenhuma biblioteca: o envio do push está em push.ts.
 //
 // Segredos necessários (Supabase → Edge Functions → Secrets):
@@ -16,6 +20,11 @@ import { enviarPush, type Inscricao } from './push.ts';
 const URL_SUPABASE = Deno.env.get('SUPABASE_URL')!;
 const CHAVE_SERVICO = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY')!;
 const FUSO = Deno.env.get('FUSO_HORARIO') ?? 'America/Sao_Paulo';
+
+// Brasil não tem mais horário de verão desde 2019, então o fuso de
+// São Paulo é sempre UTC-3. Guardamos fixo para poder calcular quantas
+// horas faltam para o horário de abertura sem depender de biblioteca.
+const DESLOCAMENTO_HORAS = -3;
 
 const VAPID = {
   publica: Deno.env.get('VAPID_PUBLIC_KEY') ?? '',
@@ -69,6 +78,34 @@ function formatarDia(iso: string) {
   return `${dia}/${mes}/${ano}`;
 }
 
+// Momento (em ms desde 1970) do horário de abertura de um turno, já
+// convertendo de hora local (Brasília) para UTC.
+function aberturaEmMs(dataISO: string, horaAbertura: string): number {
+  const [ano, mes, dia] = dataISO.split('-').map(Number);
+  const [hora, minuto] = horaAbertura.split(':').map(Number);
+  return Date.UTC(ano, mes - 1, dia, hora - DESLOCAMENTO_HORAS, minuto);
+}
+
+// Em qual das 3 chamadas do dia estamos (a função roda às 8h, 14h e 21h
+// de Brasília — veja o agendamento no README). Serve só para não mandar o
+// mesmo aviso duas vezes se a função for chamada manualmente fora de hora.
+function faixaDoMomento(): string {
+  const hora = Number(
+    new Intl.DateTimeFormat('en-US', { timeZone: FUSO, hour: '2-digit', hour12: false }).format(
+      new Date(),
+    ),
+  );
+  if (hora < 12) return 'manha';
+  if (hora < 18) return 'tarde';
+  return 'noite';
+}
+
+function textoHoras(horas: number): string {
+  if (horas < 1) return 'menos de 1 hora';
+  const h = Math.round(horas);
+  return `${h} hora${h === 1 ? '' : 's'}`;
+}
+
 Deno.serve(async () => {
   try {
     if (!VAPID.publica || !VAPID.privada) {
@@ -80,6 +117,7 @@ Deno.serve(async () => {
 
     const hoje = dataLocal(0);
     const amanha = dataLocal(1);
+    const faixa = faixaDoMomento();
 
     const [escalas, membros, inscricoes, prefsLinhas, enviados] = await Promise.all([
       api('escalas?select=itens&status=eq.publicada'),
@@ -106,28 +144,47 @@ Deno.serve(async () => {
     let enviadosAgora = 0;
     let falhas = 0;
     let expiradas = 0;
+    let ignoradosPassados = 0;
 
     for (const item of alvos) {
-      const quando = item.data === hoje ? 'hoje' : 'amanha';
+      const ehHoje = item.data === hoje;
       const tipo = tipos[item.tipo] ?? {};
       const descricao = APELIDOS[item.tipo] ?? item.tipo;
-      const abertura = tipo.horaAbertura ? ` Chegue às ${tipo.horaAbertura}.` : '';
+
+      let quando: string;
+      let titulo: string;
+      let corpo: string;
+
+      if (ehHoje) {
+        // No dia do turno, mandamos até 3 avisos (manhã/tarde/noite) com a
+        // contagem regressiva, pra realmente não esquecer. Se o horário de
+        // abertura já passou, não faz sentido avisar "faltam X horas" —
+        // pulamos esse turno nesta chamada.
+        if (!tipo.horaAbertura) continue;
+        const restanteMs = aberturaEmMs(item.data, tipo.horaAbertura) - Date.now();
+        if (restanteMs <= 0) {
+          ignoradosPassados++;
+          continue;
+        }
+        quando = `hoje-${faixa}`;
+        titulo = '🔑 Hoje é o seu dia de abrir a igreja';
+        corpo =
+          `Faltam ${textoHoras(restanteMs / 3600000)} para abrir (${descricao}, chegar às ${tipo.horaAbertura}).` +
+          (item.observacao ? ` (${item.observacao})` : '');
+      } else {
+        quando = 'amanha';
+        titulo = '🔔 Amanhã é o seu dia de abrir a igreja';
+        const abertura = tipo.horaAbertura ? ` Chegue às ${tipo.horaAbertura}.` : '';
+        corpo =
+          `${formatarDia(item.data)} — ${descricao}.${abertura}` +
+          (item.observacao ? ` (${item.observacao})` : '');
+      }
 
       for (const membroId of item.membroIds ?? []) {
         const chave = `${membroId}|${item.data}|${item.tipo}|${quando}`;
         if (jaAvisados.has(chave)) continue;
 
-        const conteudo = JSON.stringify({
-          titulo:
-            quando === 'hoje'
-              ? '🔑 Hoje é o seu dia de abrir a igreja'
-              : '🔔 Amanhã é o seu dia de abrir a igreja',
-          corpo:
-            `${formatarDia(item.data)} — ${descricao}.${abertura}` +
-            (item.observacao ? ` (${item.observacao})` : ''),
-          tag: chave,
-          url: './',
-        });
+        const conteudo = JSON.stringify({ titulo, corpo, tag: chave, url: './' });
 
         let algumOk = false;
         for (const inscricao of porMembro.get(membroId) ?? []) {
@@ -167,10 +224,12 @@ Deno.serve(async () => {
     const resumo = {
       hoje,
       amanha,
+      faixa,
       turnos: alvos.length,
       enviados: enviadosAgora,
       falhas,
       inscricoesExpiradas: expiradas,
+      ignoradosPorJaTerPassado: ignoradosPassados,
     };
     console.log('lembretes', resumo);
     return Response.json(resumo);
