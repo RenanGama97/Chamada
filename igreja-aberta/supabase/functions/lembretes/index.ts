@@ -176,6 +176,10 @@ Deno.serve(async () => {
           `Faltam ${textoHoras(restanteMs / 3600000)} para abrir (${descricao}, chegar às ${tipo.horaAbertura}).` +
           (item.observacao ? ` (${item.observacao})` : '');
       } else {
+        // A véspera só avisa na chamada da noite — assim a mensagem sempre
+        // chega à noite (pra lembrar antes de dormir), em vez de depender
+        // de qual das 3 chamadas do dia rodar primeiro.
+        if (faixa !== 'noite') continue;
         quando = 'amanha';
         titulo = '🔔 Amanhã é o seu dia de abrir a igreja';
         const abertura = tipo.horaAbertura ? ` Chegue às ${tipo.horaAbertura}.` : '';
