@@ -59,7 +59,11 @@ async function api(caminho: string, init: RequestInit = {}) {
   if (!resposta.ok) {
     throw new Error(`${caminho} -> ${resposta.status} ${await resposta.text()}`);
   }
-  return resposta.status === 204 ? null : await resposta.json();
+  // Um POST/DELETE sem "Prefer: return=representation" volta com o corpo
+  // vazio (201/204) — tentar ler isso como JSON quebra, então só faz o
+  // parse quando realmente veio alguma coisa.
+  const texto = await resposta.text();
+  return texto ? JSON.parse(texto) : null;
 }
 
 // Data de "hoje" no fuso da igreja, no formato AAAA-MM-DD.
